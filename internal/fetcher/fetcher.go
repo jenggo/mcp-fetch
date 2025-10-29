@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -11,6 +12,12 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/goccy/go-json"
+
+	"github.com/enetx/surf"
+
+	html2md "github.com/JohannesKaufmann/html-to-markdown"
+	"github.com/go-shiori/go-readability"
+	"golang.org/x/net/html/charset"
 )
 
 // Fetcher provides methods for fetching web content in various formats
@@ -18,17 +25,35 @@ type Fetcher struct {
 	client      *http.Client
 	logFilePath string
 	maxLogSize  int64
+	// adblock/blocking moved into its own Blocker (sanitize.go)
+	blocker *Blocker
 }
 
 // New creates a new Fetcher instance
 func New() *Fetcher {
-	return &Fetcher{
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+	// Build a Surf client and convert to the standard *http.Client.
+	// Configure impersonation to behave like Chrome, enable session (cookie jar),
+	// enable HTTP/3 and use singleton connection pooling for reuse.
+	stdClient := surf.NewClient().
+		Builder().
+		Impersonate().Chrome().
+		Session().
+		HTTP3().
+		Singleton().
+		Timeout(30 * time.Second).
+		Build().
+		Std()
+
+	// Initialize Fetcher and set up Blocker (adblock logic moved to sanitize.go)
+	f := &Fetcher{
+		client:      stdClient,
 		logFilePath: "/tmp/mcp-fetch.log",
 		maxLogSize:  10 * 1024 * 1024, // 10MB
+		// Blocker is constructed from environment or configuration in sanitize.go
+		blocker: NewBlockerFromEnv(),
 	}
+
+	return f
 }
 
 // applyLengthLimits applies max_length and start_index limitations to text
@@ -43,12 +68,34 @@ func (f *Fetcher) applyLengthLimits(text string, maxLength, startIndex int) stri
 	return text[startIndex:end]
 }
 
+// min returns the smaller of two ints.
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 // fetch performs the HTTP request with security checks
 func (f *Fetcher) fetch(payload *RequestPayload) (*http.Response, error) {
 	// Check URL safety first
 	if err := CheckURLSafety(payload.URL); err != nil {
 		f.logf("SECURITY BLOCKED: url=%s error=%v", payload.URL, err)
 		return nil, err
+	}
+
+	// Parse URL to inspect hostname for adblock
+	u, err := url.Parse(payload.URL)
+	if err != nil {
+		f.logf("REQUEST ERROR (parse): url=%s error=%v", payload.URL, err)
+		return nil, fmt.Errorf("invalid URL: %w", err)
+	}
+
+	hostname := u.Hostname()
+	// Enforce adblock before making network request using Blocker
+	if f.blocker != nil && f.blocker.IsBlocked(hostname) {
+		f.logf("BLOCKED HOST (pre-fetch): url=%s host=%s", payload.URL, hostname)
+		return nil, fmt.Errorf("blocked host: %s", hostname)
 	}
 
 	req, err := http.NewRequest("GET", payload.URL, nil)
@@ -90,7 +137,14 @@ func (f *Fetcher) HTML(payload *RequestPayload) *ToolResponse {
 	}
 	defer resp.Body.Close()
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	// Decode body to UTF-8 based on Content-Type when possible
+	reader, err := charset.NewReader(resp.Body, resp.Header.Get("Content-Type"))
+	if err != nil {
+		// fallback to raw body
+		reader = resp.Body
+	}
+
+	doc, err := goquery.NewDocumentFromReader(reader)
 	if err != nil {
 		f.logf("HTML PARSE ERROR: url=%s error=%v", payload.URL, err)
 		return NewErrorResponse(fmt.Sprintf("failed to parse HTML: %v", err))
@@ -101,6 +155,11 @@ func (f *Fetcher) HTML(payload *RequestPayload) *ToolResponse {
 	if !raw {
 		doc.Find("script").Remove()
 		doc.Find("style").Remove()
+	}
+
+	// Sanitize document (remove ad nodes and resources that match blocklists) using Blocker
+	if f.blocker != nil {
+		f.blocker.SanitizeDocument(doc)
 	}
 
 	html, err := doc.Html()
@@ -156,15 +215,30 @@ func (f *Fetcher) TXT(payload *RequestPayload) *ToolResponse {
 	}
 	defer resp.Body.Close()
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	// Decode body to UTF-8 based on Content-Type when possible
+	reader, err := charset.NewReader(resp.Body, resp.Header.Get("Content-Type"))
+	if err != nil {
+		// fallback to raw body
+		reader = resp.Body
+	}
+
+	doc, err := goquery.NewDocumentFromReader(reader)
 	if err != nil {
 		f.logf("TXT PARSE ERROR: url=%s error=%v", payload.URL, err)
 		return NewErrorResponse(fmt.Sprintf("failed to parse HTML: %v", err))
 	}
 
-	// Remove script and style elements
-	doc.Find("script").Remove()
-	doc.Find("style").Remove()
+	// If raw param is not true, strip <script> and <style> blocks
+	raw := payload.Raw != nil && *payload.Raw
+	if !raw {
+		doc.Find("script").Remove()
+		doc.Find("style").Remove()
+	}
+
+	// Sanitize document (remove ad nodes and resources that match blocklists) using Blocker
+	if f.blocker != nil {
+		f.blocker.SanitizeDocument(doc)
+	}
 
 	// Extract text content
 	text := doc.Find("body").Text()
@@ -181,6 +255,11 @@ func (f *Fetcher) TXT(payload *RequestPayload) *ToolResponse {
 }
 
 // Markdown fetches a website and returns the content as Markdown
+// Improvements:
+// - decode non-UTF8 pages to UTF-8 using charset.NewReader
+// - use readability to extract main article content when available
+// - resolve relative URLs for <img> and <a> to absolute URLs
+// - convert HTML to Markdown using html-to-markdown library
 func (f *Fetcher) Markdown(payload *RequestPayload) *ToolResponse {
 	resp, err := f.fetch(payload)
 	if err != nil {
@@ -189,13 +268,20 @@ func (f *Fetcher) Markdown(payload *RequestPayload) *ToolResponse {
 	}
 	defer resp.Body.Close()
 
-	// Read the raw HTML from the response body
-	htmlBytes, err := io.ReadAll(resp.Body)
+	// Decode body to UTF-8 using Content-Type charset when possible.
+	var reader io.Reader
+	reader, err = charset.NewReader(resp.Body, resp.Header.Get("Content-Type"))
+	if err != nil {
+		// Fallback to raw body if charset conversion fails
+		reader = resp.Body
+	}
+
+	// Read the HTML
+	htmlBytes, err := io.ReadAll(reader)
 	if err != nil {
 		f.logf("MARKDOWN READ ERROR: url=%s error=%v", payload.URL, err)
 		return NewErrorResponse(fmt.Sprintf("failed to read HTML: %v", err))
 	}
-
 	htmlStr := string(htmlBytes)
 
 	// Remove <script> and <style> blocks unless raw is true
@@ -204,63 +290,128 @@ func (f *Fetcher) Markdown(payload *RequestPayload) *ToolResponse {
 		htmlStr = stripScriptsAndStyles(htmlStr)
 	}
 
-	doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
-	if err != nil {
-		f.logf("MARKDOWN ERROR: url=%s error=%v", payload.URL, err)
-		return NewErrorResponse(fmt.Sprintf("failed to parse HTML for Markdown: %v", err))
-	}
-
-	var sb strings.Builder
-	doc.Find("h1, h2, h3, h4, h5, h6").Each(func(i int, s *goquery.Selection) {
-		tag := goquery.NodeName(s)
-		level := 1
-		switch tag {
-		case "h1":
-			level = 1
-		case "h2":
-			level = 2
-		case "h3":
-			level = 3
-		case "h4":
-			level = 4
-		case "h5":
-			level = 5
-		case "h6":
-			level = 6
+	// Try readability extraction to get the main article content (if available).
+	// Use resp.Request.URL as base for resolving links later.
+	if resp.Request != nil && resp.Request.URL != nil {
+		if article, rerr := readability.FromReader(strings.NewReader(htmlStr), resp.Request.URL); rerr == nil {
+			if strings.TrimSpace(article.Content) != "" {
+				htmlStr = article.Content
+			}
 		}
-		sb.WriteString(strings.Repeat("#", level) + " " + strings.TrimSpace(s.Text()) + "\n\n")
-	})
-
-	doc.Find("p").Each(func(i int, s *goquery.Selection) {
-		sb.WriteString(strings.TrimSpace(s.Text()) + "\n\n")
-	})
-
-	doc.Find("ul").Each(func(i int, s *goquery.Selection) {
-		s.Find("li").Each(func(j int, li *goquery.Selection) {
-			sb.WriteString("- " + strings.TrimSpace(li.Text()) + "\n")
-		})
-		sb.WriteString("\n")
-	})
-
-	doc.Find("ol").Each(func(i int, s *goquery.Selection) {
-		s.Find("li").Each(func(j int, li *goquery.Selection) {
-			sb.WriteString(fmt.Sprintf("%d. %s\n", j+1, strings.TrimSpace(li.Text())))
-		})
-		sb.WriteString("\n")
-	})
-
-	// Fallback to body text if no Markdown structure found
-	if sb.Len() == 0 {
-		sb.WriteString(strings.TrimSpace(doc.Find("body").Text()))
 	}
 
-	markdownStr := sb.String()
+	// Resolve relative URLs (images and anchors) to absolute URLs so markdown links/images are usable.
+	{
+		if doc, derr := goquery.NewDocumentFromReader(strings.NewReader(htmlStr)); derr == nil {
+			if resp.Request != nil && resp.Request.URL != nil {
+				base := resp.Request.URL
+				// images
+				doc.Find("img").Each(func(i int, s *goquery.Selection) {
+					if src, ok := s.Attr("src"); ok && strings.TrimSpace(src) != "" {
+						if u, perr := url.Parse(strings.TrimSpace(src)); perr == nil {
+							if !u.IsAbs() {
+								abs := base.ResolveReference(u)
+								s.SetAttr("src", abs.String())
+							}
+						}
+					}
+				})
+				// anchors
+				doc.Find("a").Each(func(i int, s *goquery.Selection) {
+					if href, ok := s.Attr("href"); ok && strings.TrimSpace(href) != "" {
+						if u, perr := url.Parse(strings.TrimSpace(href)); perr == nil {
+							if !u.IsAbs() {
+								abs := base.ResolveReference(u)
+								s.SetAttr("href", abs.String())
+							}
+						}
+					}
+				})
+				// sanitize ad elements and blocked resources before conversion using Blocker
+				if f.blocker != nil {
+					f.blocker.SanitizeDocument(doc)
+				}
+				// regenerate htmlStr from the modified doc
+				if newHTML, herr := doc.Html(); herr == nil {
+					htmlStr = newHTML
+				}
+			}
+		}
+	}
+
+	// Convert HTML to Markdown using html-to-markdown library.
+	// If conversion fails, fall back to a conservative goquery-based text extraction.
+	var markdownStr string
+	{
+		converter := html2md.NewConverter("", true, nil)
+		if md, merr := converter.ConvertString(htmlStr); merr == nil && strings.TrimSpace(md) != "" {
+			markdownStr = md
+		} else {
+			// Fallback: basic extraction similar to previous behavior
+			if doc, derr := goquery.NewDocumentFromReader(strings.NewReader(htmlStr)); derr == nil {
+				var sb strings.Builder
+				doc.Find("h1, h2, h3, h4, h5, h6").Each(func(i int, s *goquery.Selection) {
+					tag := goquery.NodeName(s)
+					level := 1
+					switch tag {
+					case "h1":
+						level = 1
+					case "h2":
+						level = 2
+					case "h3":
+						level = 3
+					case "h4":
+						level = 4
+					case "h5":
+						level = 5
+					case "h6":
+						level = 6
+					}
+					sb.WriteString(strings.Repeat("#", level) + " " + strings.TrimSpace(s.Text()) + "\n\n")
+				})
+
+				doc.Find("p").Each(func(i int, s *goquery.Selection) {
+					sb.WriteString(strings.TrimSpace(s.Text()) + "\n\n")
+				})
+
+				doc.Find("ul").Each(func(i int, s *goquery.Selection) {
+					s.Find("li").Each(func(j int, li *goquery.Selection) {
+						sb.WriteString("- " + strings.TrimSpace(li.Text()) + "\n")
+					})
+					sb.WriteString("\n")
+				})
+
+				doc.Find("ol").Each(func(i int, s *goquery.Selection) {
+					s.Find("li").Each(func(j int, li *goquery.Selection) {
+						sb.WriteString(fmt.Sprintf("%d. %s\n", j+1, strings.TrimSpace(li.Text())))
+					})
+					sb.WriteString("\n")
+				})
+
+				// Fallback to body text if no Markdown structure found
+				if sb.Len() == 0 {
+					sb.WriteString(strings.TrimSpace(doc.Find("body").Text()))
+				}
+				markdownStr = sb.String()
+			} else {
+				// As a last resort, use raw HTML stripped of scripts/styles and plain text fallback.
+				markdownStr = strings.TrimSpace(stripTags(htmlStr))
+			}
+		}
+	}
 
 	// Apply length limits
 	markdownStr = f.applyLengthLimits(markdownStr, payload.GetMaxLength(), payload.GetStartIndex())
 
 	f.logf("MARKDOWN SUCCESS: url=%s length=%d", payload.URL, len(markdownStr))
 	return NewSuccessResponse(markdownStr)
+}
+
+// stripTags is a tiny helper fallback to remove tags when everything else fails.
+// It is conservative and intended only as a last-resort fallback.
+func stripTags(html string) string {
+	re := regexp.MustCompile(`(?s)<[^>]*>`)
+	return strings.TrimSpace(re.ReplaceAllString(html, ""))
 }
 
 // logf writes a log entry to /tmp/mcp-fetch.log, truncating if file exceeds maxLogSize
